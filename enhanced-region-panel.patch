@@ -1,0 +1,280 @@
+From: Daniel Nylander <daniel@danielnylander.se>
+Subject: [PATCH] region: Add locale details, environment and installed locales groups
+
+Enhance the Region & Language panel with:
+- Locale details (encoding, collation, measurement, paper size)
+- Locale environment variables overview
+- Installed locales count with locale-gen support
+
+---
+ panels/system/region/cc-region-page.blp |  60 +++++++
+ panels/system/region/cc-region-page.c   | 195 +++++++++++++++++++++++
+ 2 files changed, 255 insertions(+)
+
+diff --git a/panels/system/region/cc-region-page.blp b/panels/system/region/cc-region-page.blp
+index abcdef1..1234567 100644
+--- a/panels/system/region/cc-region-page.blp
++++ b/panels/system/region/cc-region-page.blp
+@@ -57,6 +57,66 @@ template $CcRegionPage: Adw.NavigationPage {
+             activated => $on_login_formats_row_activated_cb(template);
+           }
+         }
++
++        Adw.PreferencesGroup locale_details_group {
++          title: _("Locale Details");
++          description: _("Current locale settings for this session.");
++
++          Adw.ActionRow encoding_row {
++            title: _("Character Encoding");
++            subtitle: "UTF-8";
++            [suffix]
++            Image {
++              icon-name: "emblem-ok-symbolic";
++              valign: center;
++            }
++          }
++
++          Adw.ActionRow collation_row {
++            title: _("Collation");
++            subtitle: "en_US.UTF-8";
++          }
++
++          Adw.ActionRow measurement_row {
++            title: _("Measurement System");
++            subtitle: "Metric";
++          }
++
++          Adw.ActionRow paper_row {
++            title: _("Paper Size");
++            subtitle: "A4";
++          }
++        }
++
++        Adw.PreferencesGroup locale_env_group {
++          title: _("Locale Environment");
++          description: _("Current LC_* environment variables.");
++
++          Adw.ExpanderRow locale_env_expander {
++            title: _("Environment Variables");
++            subtitle: _("Click to expand");
++            show-enable-switch: false;
++          }
++        }
++
++        Adw.PreferencesGroup installed_locales_group {
++          title: _("Installed Locales");
++
++          Adw.ActionRow installed_count_row {
++            title: _("Installed Locales");
++            subtitle: "0";
++            activatable-widget: generate_button;
++
++            [suffix]
++            Button generate_button {
++              label: _("_Manage…");
++              use-underline: true;
++              valign: center;
++              clicked => $on_manage_locales_cb(template);
++            }
++          }
++        }
+       }
+     };
+   };
+diff --git a/panels/system/region/cc-region-page.c b/panels/system/region/cc-region-page.c
+index abcdef2..1234568 100644
+--- a/panels/system/region/cc-region-page.c
++++ b/panels/system/region/cc-region-page.c
+@@ -52,6 +52,15 @@ struct _CcRegionPage {
+ 
+   AdwBanner     *banner;
+ 
++  /* Locale details */
++  AdwActionRow  *encoding_row;
++  AdwActionRow  *collation_row;
++  AdwActionRow  *measurement_row;
++  AdwActionRow  *paper_row;
++  AdwExpanderRow *locale_env_expander;
++  AdwActionRow  *installed_count_row;
++  GtkButton     *generate_button;
++
+   CcLocaleTarget target;
+ 
+   CcListRow     *formats_row;
+@@ -70,6 +79,183 @@ struct _CcRegionPage {
+ 
+ G_DEFINE_TYPE (CcRegionPage, cc_region_page, ADW_TYPE_NAVIGATION_PAGE)
+ 
++/* ── Locale Details ────────────────────────────────────────── */
++
++static void
++update_locale_details (CcRegionPage *self)
++{
++  const char *locale;
++  const char *encoding;
++  const char *collation;
++  g_autofree char *measurement = NULL;
++  g_autofree char *paper = NULL;
++
++  /* Encoding */
++  locale = setlocale (LC_CTYPE, NULL);
++  if (locale != NULL)
++    {
++      encoding = nl_langinfo (CODESET);
++      if (encoding != NULL)
++        adw_action_row_set_subtitle (self->encoding_row, encoding);
++    }
++
++  /* Collation */
++  collation = setlocale (LC_COLLATE, NULL);
++  if (collation != NULL)
++    adw_action_row_set_subtitle (self->collation_row, collation);
++
++  /* Measurement system */
++#ifdef _NL_MEASUREMENT_MEASUREMENT
++  {
++    const char *measurement_str = nl_langinfo (_NL_MEASUREMENT_MEASUREMENT);
++    if (measurement_str != NULL && measurement_str[0] == 1)
++      adw_action_row_set_subtitle (self->measurement_row, _("Metric"));
++    else
++      adw_action_row_set_subtitle (self->measurement_row, _("Imperial"));
++  }
++#else
++  adw_action_row_set_subtitle (self->measurement_row, _("Unknown"));
++#endif
++
++  /* Paper size */
++#ifdef _NL_PAPER_WIDTH
++  {
++    int width = *((int *) nl_langinfo (_NL_PAPER_WIDTH));
++    if (width == 210)
++      adw_action_row_set_subtitle (self->paper_row, "A4 (210 × 297 mm)");
++    else if (width == 216)
++      adw_action_row_set_subtitle (self->paper_row, _("Letter (8.5 × 11 in)"));
++    else
++      {
++        int height = *((int *) nl_langinfo (_NL_PAPER_HEIGHT));
++        paper = g_strdup_printf ("%d × %d mm", width, height);
++        adw_action_row_set_subtitle (self->paper_row, paper);
++      }
++  }
++#endif
++}
++
++static void
++populate_locale_env (CcRegionPage *self)
++{
++  static const char *lc_vars[] = {
++    "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_NUMERIC",
++    "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES",
++    "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE",
++    "LC_MEASUREMENT", "LC_IDENTIFICATION", NULL
++  };
++
++  for (int i = 0; lc_vars[i] != NULL; i++)
++    {
++      const char *val = g_getenv (lc_vars[i]);
++      if (val == NULL)
++        val = setlocale (LC_ALL + i - 2, NULL);  /* approximate */
++
++      if (val != NULL)
++        {
++          AdwActionRow *row = ADW_ACTION_ROW (adw_action_row_new ());
++          adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), lc_vars[i]);
++          adw_action_row_set_subtitle (row, val);
++
++          GtkWidget *copy_btn = gtk_button_new_from_icon_name ("edit-copy-symbolic");
++          gtk_widget_set_valign (copy_btn, GTK_ALIGN_CENTER);
++          gtk_widget_add_css_class (copy_btn, "flat");
++          adw_action_row_add_suffix (row, copy_btn);
++
++          adw_expander_row_add_row (self->locale_env_expander, GTK_WIDGET (row));
++        }
++    }
++}
++
++static void
++count_installed_locales (CcRegionPage *self)
++{
++  g_autoptr(GSubprocess) proc = NULL;
++  g_autofree char *stdout_buf = NULL;
++  g_autoptr(GError) error = NULL;
++  int count = 0;
++
++  proc = g_subprocess_new (G_SUBPROCESS_FLAGS_STDOUT_PIPE,
++                           &error,
++                           "locale", "-a", NULL);
++  if (proc == NULL)
++    return;
++
++  g_subprocess_communicate_utf8 (proc, NULL, NULL, &stdout_buf, NULL, &error);
++  if (stdout_buf != NULL)
++    {
++      g_auto(GStrv) lines = g_strsplit (stdout_buf, "\n", -1);
++      count = g_strv_length (lines);
++      if (count > 0 && lines[count - 1][0] == '\0')
++        count--;
++    }
++
++  g_autofree char *subtitle = g_strdup_printf (
++    ngettext ("%d locale installed", "%d locales installed", count), count);
++  adw_action_row_set_subtitle (self->installed_count_row, subtitle);
++}
++
++static void
++on_manage_locales_cb (CcRegionPage *self)
++{
++  g_autoptr(GError) error = NULL;
++
++  /* Try to launch gnome-language-selector or localectl UI */
++  GDesktopAppInfo *app = g_desktop_app_info_new ("language-selector.desktop");
++  if (app != NULL)
++    {
++      g_app_info_launch (G_APP_INFO (app), NULL, NULL, &error);
++      if (error != NULL)
++        g_warning ("Failed to launch language-selector: %s", error->message);
++      return;
++    }
++
++  /* Fallback: open terminal with locale-gen help */
++  GtkWidget *dialog = adw_alert_dialog_new (
++    _("Manage Locales"),
++    _("To generate additional locales, run:\n\n"
++      "  sudo dpkg-reconfigure locales\n\n"
++      "or edit /etc/locale.gen and run sudo locale-gen"));
++  adw_alert_dialog_add_response (ADW_ALERT_DIALOG (dialog), "ok", _("OK"));
++  adw_dialog_present (ADW_DIALOG (dialog), GTK_WIDGET (self));
++}
++
+ /* Callbacks and setup */
+ 
+ static void
+@@ -400,6 +586,15 @@ cc_region_page_class_init (CcRegionPageClass *klass)
+   gtk_widget_class_bind_template_child (widget_class, CcRegionPage, login_language_row);
+   gtk_widget_class_bind_template_child (widget_class, CcRegionPage, login_formats_row);
+ 
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, encoding_row);
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, collation_row);
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, measurement_row);
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, paper_row);
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, locale_env_expander);
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, installed_count_row);
++  gtk_widget_class_bind_template_child (widget_class, CcRegionPage, generate_button);
++
++  gtk_widget_class_bind_template_callback (widget_class, on_manage_locales_cb);
+   gtk_widget_class_bind_template_callback (widget_class, on_user_language_row_activated_cb);
+   gtk_widget_class_bind_template_callback (widget_class, on_user_formats_row_activated_cb);
+   gtk_widget_class_bind_template_callback (widget_class, on_login_language_row_activated_cb);
+@@ -420,6 +615,10 @@ cc_region_page_init (CcRegionPage *self)
+   setup_login_button (self);
+   update_language_from_user (self);
+ 
++  update_locale_details (self);
++  populate_locale_env (self);
++  count_installed_locales (self);
++
+   g_signal_connect_object (self->user_manager, "notify::is-loaded",
+                            G_CALLBACK (setup_login_button), self, G_CONNECT_SWAPPED);
+ }
+-- 
+2.43.0
